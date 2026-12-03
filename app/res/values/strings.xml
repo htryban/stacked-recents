@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Stacked Recents</string>
+    <string name="description">OnePlus-style stacked Overview for the Moto launcher: the newer app sits on top, older apps tuck in behind on the left, so you can see several recent apps at once.</string>
+</resources>
