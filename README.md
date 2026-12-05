@@ -12,6 +12,10 @@ recent apps screen), like the one on OnePlus phones.
 - **OnePlus-style card header.** The app icon sits at the card's top left with
   the front card's app name next to it, without the menu arrow. Tap the icon
   to open the app's menu.
+- **App pairs.** A pair's two icons sit at the card's top left too, the second
+  tucked behind the first, a little to the right and up, with both app names
+  next to them. Tap the front icon for the first app's menu, or the edge of
+  the back icon for the second app's.
 - **RAM readout.** "3.4 GB available | 16 GB" above Clear all.
 - **Lock and App info swapped.** The actions bar button under the cards opens
   App info for the front app. Lock/Unlock moves into the app's menu.
@@ -19,6 +23,9 @@ recent apps screen), like the one on OnePlus phones.
   along the stack into its place. The card you grab stays in its place in the
   stack, and cards about to move into view are loaded ahead of time so they
   don't pop in.
+- **Clean quick switch.** Sliding along the gesture pill spaces the cards out
+  like stock, so the app you leave slides fully off the screen. Swiping up,
+  they gather into the stack as the app shrinks into its card.
 
 Only the phone layout (the cover screen on the Razr Fold) changes. The inner
 screen's tablet grid is left stock.
@@ -79,7 +86,10 @@ Everything happens inside the launcher, which draws Overview.
   `onPrepareGestureEndAnimation`, so it runs alongside the shrink animation.
 - **Header.** `TaskView.setIconOrientation`, `IconView.setArrowDrawable` and
   `IconView.onDraw` move the icon to the left, drop the arrow and draw the app
-  name, fading it out as the card leaves the front.
+  name, fading it out as the card leaves the front. For app pairs,
+  `GroupedTaskView.updateIconPlacement` stacks the icons at the left edge, and
+  `computeAndSetIconTouchDelegate` trims the back icon's touch area to the part
+  that shows.
 - **Actions bar.** The clear-all fade is computed from the page spacing, which
   is negative here, so that call sees the stock spacing. The RAM readout uses
   the bar's unused lock hint text. The lock button runs the launcher's own App
@@ -90,6 +100,10 @@ Everything happens inside the launcher, which draws Overview.
   jumping. The grabbed card's raised Z is reset so the drawing order holds.
   `loadVisibleTaskData` normally loads screenshots and icons for the front card
   ±2; the hook also loads three more older cards.
+- **Quick switch.** While the cards are full screen (RecentsView fullscreen
+  progress 1: quick switch, the start of a swipe up, launching an app) each
+  card's extra translation blends to the stock spacing, and the live app window
+  gets the same offset through `TaskViewSimulator.setScroll`.
 
 Settings are kept in the launcher's device-protected preferences
 (`com.trydent.stackedrecents.xml`).

@@ -74,7 +74,9 @@ final class StackHooks {
     private final Settings settings = new Settings();
 
     private Class<?> recentsViewCls, taskViewCls;
-    private Field fIsTablet, fContainer, fTaskWidth, fInsets, fClearAll, fPageSpacing, fDismissTx;
+    private Field fIsTablet, fContainer, fTaskWidth, fInsets, fClearAll, fPageSpacing, fDismissTx, fFullscreen;
+    /** The launcher's RecentsView, for the live app window's position (TaskViewSimulator has no link to it). */
+    private volatile java.lang.ref.WeakReference<ViewGroup> mainRv;
     private Method mGetDeviceProfile, mSetDrawingOrderEnabled, mIsEventOverView, mSetInsets,
             mApplyTx, mApplyScale, mRunningIndex, mTaskCount, mSnapToPage, mGetNextPage;
     private Object overviewState, modalState, backgroundState;
@@ -128,6 +130,7 @@ final class StackHooks {
         fContainer = Refl.field(recentsViewCls, "mContainer");
         fTaskWidth = Refl.field(recentsViewCls, "mTaskWidth");
         fDismissTx = Refl.field(taskViewCls, "mDismissTranslationX");
+        fFullscreen = Refl.field(recentsViewCls, "mFullscreenProgress");
         fInsets = Refl.field(pagedView, "mInsets");
         fClearAll = Refl.field(recentsViewCls, "mClearAllButton");
         fPageSpacing = Refl.field(pagedView, "mPageSpacing");
@@ -149,6 +152,7 @@ final class StackHooks {
         backgroundState = Refl.field(launcherState, "BACKGROUND_APP").get(null);
 
         installHeaderHooks(activityContext);
+        installPairIcons();
         installLockSwap();
         installDismissPolish();
 
@@ -242,6 +246,27 @@ final class StackHooks {
             Object self = chain.getThisObject();
             if (recentsViewCls.isInstance(self)) updateStack((ViewGroup) self);
             return result;
+        });
+
+        // While the cards are (nearly) full screen -- quick switch along the gesture pill, the start of
+        // a swipe up, a launch -- spread them out to the stock spacing, so the app being left slides
+        // fully off screen instead of staying on the edge until the new app covers it. They gather
+        // into the stack as fullscreen progress goes to 0 (Overview).
+        xp.hook(recentsViewCls.getDeclaredMethod("setFullscreenProgress", float.class))
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
+            Object result = chain.proceed();
+            updateStack((ViewGroup) chain.getThisObject());
+            return result;
+        });
+        // The live app window follows the running card through TaskViewSimulator.setScroll(scroll
+        // offset of the running card); add the same extra translation the card gets.
+        xp.hook(cl.loadClass("com.android.quickstep.util.TaskViewSimulator").getDeclaredMethod("setScroll", float.class))
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
+            java.lang.ref.WeakReference<ViewGroup> ref = mainRv;
+            ViewGroup rv = ref == null ? null : ref.get();
+            if (rv == null || !active(rv)) return chain.proceed();
+            float offset = (Float) chain.getArg(0);
+            return chain.proceed(new Object[]{offset + extraTx(rv, offset)});
         });
 
         // Clear-all fade (and the action buttons, which fade the other way) is computed from page
@@ -796,8 +821,7 @@ final class StackHooks {
         xp.hook(iconViewCls.getDeclaredMethod("setArrowDrawable", Drawable.class))
                 .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
             View icon = (View) chain.getThisObject();
-            if (icon.getParent() instanceof View && ((View) icon.getParent()).getClass() == taskViewCls
-                    && phoneHeader(icon)) {
+            if (icon.getParent() instanceof View && headerCard((View) icon.getParent()) && phoneHeader(icon)) {
                 return chain.proceed(new Object[]{null});
             }
             return chain.proceed();
@@ -809,16 +833,118 @@ final class StackHooks {
             View icon = (View) chain.getThisObject();
             if (!(icon.getParent() instanceof View)) return result;
             View tv = (View) icon.getParent();
-            if (tv.getClass() != taskViewCls) return result;
+            if (!headerCard(tv)) return result;
             Float a = labelAlpha.get(tv);
             if (a == null || a <= 0f || !phoneHeader(icon)) return result;
-            Object task = mGetFirstTask.invoke(tv);
-            String title = task == null ? null : appLabel(icon.getContext(), task);
             Drawable d = (Drawable) mIconGetDrawable.invoke(icon);
-            if (title == null || title.isEmpty() || d == null) return result;
-            drawLabel((Canvas) chain.getArg(0), icon, d.getBounds(), title, a);
+            if (d == null) return result;
+            Rect bounds = d.getBounds();
+            String title;
+            if (tv.getClass() == taskViewCls) {
+                Object task = mGetFirstTask.invoke(tv);
+                title = task == null ? null : appLabel(icon.getContext(), task);
+            } else {
+                // Pair: only on the front icon, after the icons tucked in behind it.
+                Integer dx = pairBackIcons.get((View) mSecondIcon.invoke(tv));
+                if (dx == null || icon != mGetIconView.invoke(tv)) return result;
+                List<String> names = new ArrayList<>();
+                for (Object c : (List<?>) mGetTaskContainers.invoke(tv)) {
+                    Object task = mContainerTask.invoke(c);
+                    String name = task == null ? null : appLabel(icon.getContext(), task);
+                    if (name != null && !name.isEmpty()) names.add(name);
+                }
+                title = TextUtils.join(" | ", names);
+                bounds = new Rect(bounds);
+                bounds.right += dx * Math.max(0, names.size() - 1);
+            }
+            if (title == null || title.isEmpty()) return result;
+            drawLabel((Canvas) chain.getArg(0), icon, bounds, title, a);
             return result;
         });
+    }
+
+    // ---- App pairs: icons at the card's left edge, stacked ----
+
+    private static final float PAIR_DX = 0.34f, PAIR_DY = 0.14f;
+    private Class<?> groupedCls;
+    private Method mSecondIcon, mThirdIcon, mDrawableWidth, mDelegateSetBounds;
+    /** Second icon of a stacked pair -> how far right of the front icon it sits (px). */
+    private final Map<View, Integer> pairBackIcons = new WeakHashMap<>();
+
+    /** Cards that get the OnePlus header: plain tasks and app pairs (not desktop cards). */
+    private boolean headerCard(View tv) {
+        return tv.getClass() == taskViewCls || (groupedCls != null && groupedCls.isInstance(tv));
+    }
+
+    /**
+     * App pair cards: stock centres one icon (with its menu arrow) over each app. Instead both go to
+     * the card's left edge like a single app's icon, the second tucked behind the first, a little to
+     * the right and up (a third, in a three-app split, further behind). Each still opens its own
+     * app's menu: the second icon's touch area is the strip of it that shows.
+     */
+    private void installPairIcons() throws Throwable {
+        groupedCls = cl.loadClass("com.android.quickstep.views.GroupedTaskView");
+        mSecondIcon = Refl.method(groupedCls, "getSecondaryIconView");
+        mThirdIcon = Refl.method(groupedCls, "getThirdIconView");
+        mDrawableWidth = Refl.method(iconViewCls, "getDrawableWidth");
+        mDelegateSetBounds = Refl.method(cl.loadClass("com.android.launcher3.util.TransformingTouchDelegate"),
+                "setBounds", int.class, int.class, int.class, int.class);
+
+        xp.hook(Refl.method(groupedCls, "updateIconPlacement"))
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
+            Object result = chain.proceed();
+            View tv = (View) chain.getThisObject();
+            View front = (View) mGetIconView.invoke(tv);
+            View second = (View) mSecondIcon.invoke(tv);
+            View third = (View) mThirdIcon.invoke(tv);
+            if (front == null || second == null) return result;
+            if (!phoneHeader(tv)) {
+                if (pairBackIcons.remove(second) != null) {
+                    front.setTranslationZ(0f);
+                    second.setTranslationZ(0f);
+                    if (third != null) third.setTranslationZ(0f);
+                }
+                return result;
+            }
+            int size = (Integer) mDrawableWidth.invoke(front);
+            int dx = Math.round(size * PAIR_DX), dy = Math.round(size * PAIR_DY);
+            // Wide front icon, as for a single app: it draws the names and takes taps on the header.
+            placePairIcon(front, ViewGroup.LayoutParams.MATCH_PARENT, 0, 0, 2f);
+            placePairIcon(second, size, dx, -dy, 1f);
+            if (third != null && third.getVisibility() != View.GONE) placePairIcon(third, size, 2 * dx, -2 * dy, 0f);
+            pairBackIcons.put(second, dx);
+            return result;
+        });
+
+        xp.hook(Refl.methodByArity(taskViewCls, "computeAndSetIconTouchDelegate", 3))
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
+            Object result = chain.proceed();
+            View icon = (View) chain.getArg(0);
+            Integer dx = pairBackIcons.get(icon);
+            if (dx == null || !phoneHeader(icon)) return result;
+            // Stock sets the bounds around the icon's centre (in drag layer coordinates, now in
+            // fArr); keep only the right-hand strip that shows past the front icon.
+            float[] c = (float[]) chain.getArg(1);
+            float halfW = icon.getWidth() / 2f, halfH = icon.getHeight() / 2f;
+            float pad = 8 * icon.getResources().getDisplayMetrics().density;
+            mDelegateSetBounds.invoke(chain.getArg(2), Math.round(c[0] + halfW - dx), Math.round(c[1] - halfH),
+                    Math.round(c[0] + halfW + Math.min(pad, Math.max(0f, 2 * halfW - dx - 1))), Math.round(c[1] + halfH));
+            return result;
+        });
+    }
+
+    private static void placePairIcon(View icon, int width, int tx, int ty, float z) {
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) icon.getLayoutParams();
+        lp.gravity = Gravity.TOP | Gravity.LEFT;
+        lp.width = width;
+        lp.leftMargin = 0;
+        lp.rightMargin = 0;
+        icon.setLayoutParams(lp);
+        icon.setTranslationX(tx);
+        icon.setTranslationY(ty);
+        // Drawing order only (front icon on top): no shadow.
+        if (icon.getOutlineProvider() != null) icon.setOutlineProvider(null);
+        icon.setTranslationZ(z);
     }
 
     /** The task's title, or (Moto leaves it empty) the app's label. */
@@ -909,7 +1035,8 @@ final class StackHooks {
             // Which side the older cards (higher index) are on: -1 left, +1 right. Overview lays out
             // its pages right to left, so don't go by the layout direction.
             int olderSide = olderSide(rv);
-            float g1 = taskWidth * (settings.peek + settings.shrink / 2f);
+            float spread = spread(rv);
+            float stockStep = stockStep(rv, taskWidth, pageStep);
             for (int i = 0; i < rv.getChildCount(); i++) {
                 View c = rv.getChildAt(i);
                 if (!taskViewCls.isInstance(c)) continue;
@@ -920,13 +1047,12 @@ final class StackHooks {
                     // snapping back when the layout settles.
                     float d = (c.getLeft() + fDismissTx.getFloat(c) + c.getWidth() / 2f - center) / pageStep;
                     label = Math.max(0f, Math.min(1f, 1f - Math.abs(d) * 2.5f));
+                    tx = stackTx(d, olderSide, taskWidth, pageStep, stockStep, spread);
                     float u = d * olderSide;
                     if (u > 0f) {
-                        float g = g1 * (1f - (float) Math.pow(PEEK_DECAY, u)) / (1f - PEEK_DECAY);
-                        float shift = u * pageStep - g; // towards the centre
-                        tx = -olderSide * shift;
                         scale = 1f - settings.shrink * (1f - (float) Math.pow(SHRINK_DECAY, u)) / (1f - SHRINK_DECAY);
                     }
+                    scale += (1f - scale) * spread;
                 }
                 Float oldLabel = labelAlpha.get(c);
                 if (oldLabel == null || oldLabel != label) {
@@ -951,6 +1077,46 @@ final class StackHooks {
             }
         } catch (ReflectiveOperationException e) {
             Hook.log("updateStack", e);
+        }
+    }
+
+    /** 0 in Overview, 1 while the cards are full screen (RecentsView fullscreen progress). */
+    private float spread(View rv) throws IllegalAccessException {
+        return Math.max(0f, Math.min(1f, fFullscreen.getFloat(rv)));
+    }
+
+    /** Card centre-to-centre distance with the stock page spacing. */
+    private float stockStep(View rv, int taskWidth, float pageStep) {
+        Integer stock = stockSpacing.get(rv);
+        return stock == null ? pageStep : taskWidth + stock;
+    }
+
+    /**
+     * Extra translationX for a card d page steps right of the centre (by layout position). In the
+     * stack, older cards tuck in behind the front card; while full screen (spread 1) every card sits
+     * at the stock spacing instead.
+     */
+    private float stackTx(float d, int olderSide, int taskWidth, float pageStep, float stockStep, float spread) {
+        float tx = 0f;
+        float u = d * olderSide;
+        if (u > 0f) {
+            float g1 = taskWidth * (settings.peek + settings.shrink / 2f);
+            float g = g1 * (1f - (float) Math.pow(PEEK_DECAY, u)) / (1f - PEEK_DECAY);
+            tx = -olderSide * (u * pageStep - g); // towards the centre
+        }
+        return tx + (d * (stockStep - pageStep) - tx) * spread;
+    }
+
+    /** {@link #stackTx} for the live app window, whose layout position is offset px right of the centre. */
+    private float extraTx(ViewGroup rv, float offset) {
+        try {
+            int taskWidth = fTaskWidth.getInt(rv);
+            float pageStep = taskWidth + fPageSpacing.getInt(rv);
+            if (taskWidth <= 0 || pageStep <= 0f) return 0f;
+            return stackTx(offset / pageStep, olderSide(rv), taskWidth, pageStep,
+                    stockStep(rv, taskWidth, pageStep), spread(rv));
+        } catch (IllegalAccessException e) {
+            return 0f;
         }
     }
 
@@ -983,6 +1149,7 @@ final class StackHooks {
 
     private void attach(View rv) {
         if (!views.add(rv)) return;
+        mainRv = new java.lang.ref.WeakReference<>((ViewGroup) rv);
         try {
             mSetDrawingOrderEnabled.invoke(rv, true);
         } catch (ReflectiveOperationException e) {
