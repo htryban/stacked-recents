@@ -129,5 +129,17 @@ provides them at runtime.
 
 ## License
 
-MIT. `app/libxposed-api` is from [libxposed](https://github.com/libxposed/api)
-(Apache 2.0).
+Copyright (C) 2026 Henry Tryban
+
+Stacked Recents is free software: you can redistribute it and/or modify it under the terms of the
+[GNU General Public License, version 3](LICENSE). Anyone who shares this module or a version of it
+must share its full source under the same license. Versions before this license change
+(commit `c7c01e7` and earlier) were released under the MIT License.
+
+`app/libxposed-api` is from [libxposed](https://github.com/libxposed/api), under Apache 2.0.
+
+### Name
+
+The license covers the code, not the Stacked Recents name. Use it only to refer to this module or in
+unmodified builds of it. If you publish a modified version, give it a different name and
+application ID so it isn't mistaken for this module.
