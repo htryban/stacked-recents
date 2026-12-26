@@ -1,3 +1,5 @@
+<img src="docs/icon.png" width="128" alt="Stacked Recents icon">
+
 # Stacked Recents
 
 An LSPosed module that gives the Motorola launcher a stacked Overview (the
@@ -138,8 +140,8 @@ must share its full source under the same license. Versions before this license 
 
 `app/libxposed-api` is from [libxposed](https://github.com/libxposed/api), under Apache 2.0.
 
-### Name
+### Name and icon
 
-The license covers the code, not the Stacked Recents name. Use it only to refer to this module or in
-unmodified builds of it. If you publish a modified version, give it a different name and
-application ID so it isn't mistaken for this module.
+The license covers the code, not the Stacked Recents name or its icon. Use them only to refer to
+this module or in unmodified builds of it. If you publish a modified version, give it a different
+name, icon and application ID so it isn't mistaken for this module.
