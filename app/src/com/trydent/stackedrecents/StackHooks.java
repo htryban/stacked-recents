@@ -845,17 +845,11 @@ final class StackHooks {
                 title = task == null ? null : appLabel(icon.getContext(), task);
             } else {
                 // Pair: only on the front icon, after the icons tucked in behind it.
-                Integer dx = pairBackIcons.get((View) mSecondIcon.invoke(tv));
-                if (dx == null || icon != mGetIconView.invoke(tv)) return result;
-                List<String> names = new ArrayList<>();
-                for (Object c : (List<?>) mGetTaskContainers.invoke(tv)) {
-                    Object task = mContainerTask.invoke(c);
-                    String name = task == null ? null : appLabel(icon.getContext(), task);
-                    if (name != null && !name.isEmpty()) names.add(name);
-                }
-                title = TextUtils.join(" | ", names);
+                PairHeader h = icon == mGetIconView.invoke(tv) ? pairHeader(tv, icon, bounds) : null;
+                if (h == null) return result;
+                title = h.text;
                 bounds = new Rect(bounds);
-                bounds.right += dx * Math.max(0, names.size() - 1);
+                bounds.right = h.iconsRight;
             }
             if (title == null || title.isEmpty()) return result;
             drawLabel((Canvas) chain.getArg(0), icon, bounds, title, a);
@@ -865,11 +859,74 @@ final class StackHooks {
 
     // ---- App pairs: icons at the card's left edge, stacked ----
 
-    private static final float PAIR_DX = 0.34f, PAIR_DY = 0.14f;
+    private static final float PAIR_DX = 0.55f, PAIR_DY = 0.14f;
+    private static final String PAIR_SEPARATOR = " | ";
     private Class<?> groupedCls;
-    private Method mSecondIcon, mThirdIcon, mDrawableWidth, mDelegateSetBounds;
+    private Method mSecondIcon, mThirdIcon, mDrawableWidth, mDelegateSetBounds, mIsLeftRight;
     /** Second icon of a stacked pair -> how far right of the front icon it sits (px). */
     private final Map<View, Integer> pairBackIcons = new WeakHashMap<>();
+    /** Front icon of a pair -> where the last touch on the header began (px from its left edge). */
+    private final Map<View, Float> pairTouchX = new WeakHashMap<>();
+
+    /** What a pair's header shows, and which app each part of it belongs to. */
+    private static final class PairHeader {
+        String text;
+        int iconsRight;
+        /** ends[n]: right edge of header part n; owner[n]: the app (container index) it opens. */
+        final List<Float> ends = new ArrayList<>();
+        final List<Integer> owner = new ArrayList<>();
+
+        void part(float end, int app) {
+            ends.add(end);
+            owner.add(app);
+        }
+
+        int appAt(float x) {
+            for (int n = 0; n < ends.size(); n++) if (x < ends.get(n)) return owner.get(n);
+            return owner.get(owner.size() - 1);
+        }
+    }
+
+    /** Null when the pair's icons are not stacked (tablet layout, header off). */
+    private PairHeader pairHeader(View tv, View front, Rect bounds) throws ReflectiveOperationException {
+        Integer dx = pairBackIcons.get((View) mSecondIcon.invoke(tv));
+        if (dx == null) return null;
+        List<String> names = new ArrayList<>();
+        List<Integer> apps = new ArrayList<>();
+        List<?> containers = (List<?>) mGetTaskContainers.invoke(tv);
+        PairHeader h = new PairHeader();
+        for (int i = 0; i < containers.size(); i++) {
+            Object task = mContainerTask.invoke(containers.get(i));
+            String name = task == null ? null : appLabel(front.getContext(), task);
+            if (name != null && !name.isEmpty()) {
+                names.add(name);
+                apps.add(i);
+            }
+            h.part(bounds.right + i * dx, i);
+        }
+        if (containers.isEmpty()) return null;
+        h.iconsRight = bounds.right + dx * (containers.size() - 1);
+
+        // Names that don't fit side by side are shortened to an equal share each, so that every
+        // app keeps a name to tap.
+        Paint paint = labelPaint(front);
+        float gap = labelGap(front), sep = paint.measureText(PAIR_SEPARATOR);
+        float room = front.getWidth() - h.iconsRight - 2 * gap;
+        if (!names.isEmpty() && paint.measureText(TextUtils.join(PAIR_SEPARATOR, names)) > room) {
+            float share = Math.max(0f, (room - sep * (names.size() - 1)) / names.size());
+            for (int i = 0; i < names.size(); i++) {
+                names.set(i, TextUtils.ellipsize(names.get(i), new TextPaint(paint), share,
+                        TextUtils.TruncateAt.END).toString());
+            }
+        }
+        float x = h.iconsRight + gap;
+        for (int i = 0; i < names.size(); i++) {
+            x += paint.measureText(names.get(i)) + sep;
+            h.part(x - sep / 2f, apps.get(i));
+        }
+        h.text = TextUtils.join(PAIR_SEPARATOR, names);
+        return h;
+    }
 
     /** Cards that get the OnePlus header: plain tasks and app pairs (not desktop cards). */
     private boolean headerCard(View tv) {
@@ -878,14 +935,16 @@ final class StackHooks {
 
     /**
      * App pair cards: stock centres one icon (with its menu arrow) over each app. Instead both go to
-     * the card's left edge like a single app's icon, the second tucked behind the first, a little to
-     * the right and up (a third, in a three-app split, further behind). Each still opens its own
-     * app's menu: the second icon's touch area is the strip of it that shows.
+     * the card's left edge like a single app's icon, the second partly behind the first, to its right
+     * and, when the apps are one above the other, lower (a third, in a three-app split, further on).
+     * The front icon takes every tap on the header; the icon or name that was tapped decides whose
+     * menu opens.
      */
     private void installPairIcons() throws Throwable {
         groupedCls = cl.loadClass("com.android.quickstep.views.GroupedTaskView");
         mSecondIcon = Refl.method(groupedCls, "getSecondaryIconView");
         mThirdIcon = Refl.method(groupedCls, "getThirdIconView");
+        mIsLeftRight = Refl.method(groupedCls, "isLeftRight");
         mDrawableWidth = Refl.method(iconViewCls, "getDrawableWidth");
         mDelegateSetBounds = Refl.method(cl.loadClass("com.android.launcher3.util.TransformingTouchDelegate"),
                 "setBounds", int.class, int.class, int.class, int.class);
@@ -907,12 +966,17 @@ final class StackHooks {
                 return result;
             }
             int size = (Integer) mDrawableWidth.invoke(front);
-            int dx = Math.round(size * PAIR_DX), dy = Math.round(size * PAIR_DY);
+            boolean sideBySide = Boolean.TRUE.equals(mIsLeftRight.invoke(tv));
+            int dx = Math.round(size * PAIR_DX), dy = sideBySide ? 0 : Math.round(size * PAIR_DY);
             // Wide front icon, as for a single app: it draws the names and takes taps on the header.
             placePairIcon(front, ViewGroup.LayoutParams.MATCH_PARENT, 0, 0, 2f);
-            placePairIcon(second, size, dx, -dy, 1f);
-            if (third != null && third.getVisibility() != View.GONE) placePairIcon(third, size, 2 * dx, -2 * dy, 0f);
+            placePairIcon(second, size, dx, dy, 1f);
+            if (third != null && third.getVisibility() != View.GONE) placePairIcon(third, size, 2 * dx, 2 * dy, 0f);
             pairBackIcons.put(second, dx);
+            front.setOnTouchListener((v, e) -> {
+                if (e.getActionMasked() == MotionEvent.ACTION_DOWN) pairTouchX.put(v, e.getX());
+                return false;
+            });
             return result;
         });
 
@@ -920,16 +984,28 @@ final class StackHooks {
                 .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
             Object result = chain.proceed();
             View icon = (View) chain.getArg(0);
-            Integer dx = pairBackIcons.get(icon);
-            if (dx == null || !phoneHeader(icon)) return result;
-            // Stock sets the bounds around the icon's centre (in drag layer coordinates, now in
-            // fArr); keep only the right-hand strip that shows past the front icon.
-            float[] c = (float[]) chain.getArg(1);
-            float halfW = icon.getWidth() / 2f, halfH = icon.getHeight() / 2f;
-            float pad = 8 * icon.getResources().getDisplayMetrics().density;
-            mDelegateSetBounds.invoke(chain.getArg(2), Math.round(c[0] + halfW - dx), Math.round(c[1] - halfH),
-                    Math.round(c[0] + halfW + Math.min(pad, Math.max(0f, 2 * halfW - dx - 1))), Math.round(c[1] + halfH));
+            // The front icon handles the whole header, so the second one gets no touch area.
+            if (pairBackIcons.containsKey(icon) && phoneHeader(icon)) {
+                mDelegateSetBounds.invoke(chain.getArg(2), 0, 0, 0, 0);
+            }
             return result;
+        });
+
+        // Its callers may have it inlined, which would skip the hook.
+        for (Method m : taskViewCls.getDeclaredMethods()) {
+            if (m.getName().equals("showTaskMenu") || m.getName().startsWith("lambda$setIcon$")) xp.deoptimize(m);
+        }
+        xp.hook(Refl.methodByArity(taskViewCls, "showTaskMenuWithContainer", 1))
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
+            View icon = chain.getArg(0) instanceof View ? (View) chain.getArg(0) : null;
+            Float x = icon == null ? null : pairTouchX.remove(icon);
+            View tv = (View) chain.getThisObject();
+            if (x == null || !groupedCls.isInstance(tv) || !phoneHeader(tv)) return chain.proceed();
+            Drawable d = (Drawable) mIconGetDrawable.invoke(icon);
+            PairHeader h = d == null ? null : pairHeader(tv, icon, d.getBounds());
+            int app = h == null ? 0 : h.appAt(x);
+            Object target = app == 1 ? mSecondIcon.invoke(tv) : app == 2 ? mThirdIcon.invoke(tv) : icon;
+            return target == null ? chain.proceed() : chain.proceed(new Object[]{target});
         });
     }
 
@@ -967,7 +1043,7 @@ final class StackHooks {
         return label;
     }
 
-    private void drawLabel(Canvas canvas, View icon, Rect iconBounds, String title, float alpha) {
+    private Paint labelPaint(View icon) {
         if (labelPaint == null) {
             DisplayMetrics dm = icon.getResources().getDisplayMetrics();
             labelPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -976,7 +1052,16 @@ final class StackHooks {
             labelPaint.setTextSize(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 18, dm));
             labelPaint.setShadowLayer(4 * dm.density, 0, dm.density, 0x66000000);
         }
-        float gap = 10 * icon.getResources().getDisplayMetrics().density;
+        return labelPaint;
+    }
+
+    private static float labelGap(View icon) {
+        return 10 * icon.getResources().getDisplayMetrics().density;
+    }
+
+    private void drawLabel(Canvas canvas, View icon, Rect iconBounds, String title, float alpha) {
+        Paint labelPaint = labelPaint(icon);
+        float gap = labelGap(icon);
         float x = iconBounds.right + gap;
         float maxWidth = icon.getWidth() - x - gap;
         if (maxWidth <= 0) return;

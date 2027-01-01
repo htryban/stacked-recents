@@ -15,9 +15,9 @@ recent apps screen), like the one on OnePlus phones.
   the front card's app name next to it, without the menu arrow. Tap the icon
   to open the app's menu.
 - **App pairs.** A pair's two icons sit at the card's top left too, the second
-  tucked behind the first, a little to the right and up, with both app names
-  next to them. Tap the front icon for the first app's menu, or the edge of
-  the back icon for the second app's.
+  partly behind the first, with both app names next to them. They follow the
+  split: with one app above the other, the lower app's icon sits lower. Tap an
+  app's icon or its name for that app's menu.
 - **RAM readout.** "3.4 GB available | 16 GB" above Clear all.
 - **Lock and App info swapped.** The actions bar button under the cards opens
   App info for the front app. Lock/Unlock moves into the app's menu.
@@ -90,8 +90,9 @@ Everything happens inside the launcher, which draws Overview.
   `IconView.onDraw` move the icon to the left, drop the arrow and draw the app
   name, fading it out as the card leaves the front. For app pairs,
   `GroupedTaskView.updateIconPlacement` stacks the icons at the left edge, and
-  `computeAndSetIconTouchDelegate` trims the back icon's touch area to the part
-  that shows.
+  the front icon takes every tap on the header (`computeAndSetIconTouchDelegate`
+  turns off the back icon's touch area). `showTaskMenuWithContainer` then opens
+  the menu of the app whose icon or name was tapped.
 - **Actions bar.** The clear-all fade is computed from the page spacing, which
   is negative here, so that call sees the stock spacing. The RAM readout uses
   the bar's unused lock hint text. The lock button runs the launcher's own App
